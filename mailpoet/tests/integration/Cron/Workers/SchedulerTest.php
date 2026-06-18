@@ -11,7 +11,7 @@ use MailPoet\Entities\NewsletterEntity;
 use MailPoet\Entities\NewsletterOptionFieldEntity;
 use MailPoet\Entities\NewsletterSegmentEntity;
 use MailPoet\Entities\ScheduledTaskEntity;
-use MailPoet\Entities\ScheduledTaskSubscriberEntity;
+use MailPoet\Entities\ScheduledTaskQueuedSubscriberEntity;
 use MailPoet\Entities\SegmentEntity;
 use MailPoet\Entities\SendingQueueEntity;
 use MailPoet\Entities\SubscriberEntity;
@@ -21,6 +21,7 @@ use MailPoet\Newsletter\NewslettersRepository;
 use MailPoet\Newsletter\Scheduler\WelcomeScheduler;
 use MailPoet\Newsletter\Segment\NewsletterSegmentRepository;
 use MailPoet\Newsletter\Sending\NewsletterReplayMetadata;
+use MailPoet\Newsletter\Sending\ScheduledTaskQueuedSubscriberRepository;
 use MailPoet\Newsletter\Sending\ScheduledTasksRepository;
 use MailPoet\Newsletter\Sending\SendingQueuesRepository;
 use MailPoet\Segments\SubscribersFinder;
@@ -267,6 +268,7 @@ class SchedulerTest extends \MailPoetTest {
       'verifyWPSubscriber' => Expected::exactly(1, function() {
         return false;
       }),
+      'scheduledTaskQueuedSubscriberRepository' => $this->diContainer->get(ScheduledTaskQueuedSubscriberRepository::class),
     ], $this);
     verify($scheduler->processWelcomeNewsletter($newsletter, $task))->false();
   }
@@ -283,6 +285,7 @@ class SchedulerTest extends \MailPoetTest {
       'verifyMailpoetSubscriber' => Expected::exactly(1, function() {
         return false;
       }),
+      'scheduledTaskQueuedSubscriberRepository' => $this->diContainer->get(ScheduledTaskQueuedSubscriberRepository::class),
     ], $this);
     verify($scheduler->processWelcomeNewsletter($newsletter, $task))->false();
   }
@@ -298,6 +301,7 @@ class SchedulerTest extends \MailPoetTest {
     $scheduler = Stub::make(Scheduler::class, [
       'verifyMailpoetSubscriber' => Expected::exactly(1, true),
       'scheduledTasksRepository' => $this->diContainer->get(ScheduledTasksRepository::class),
+      'scheduledTaskQueuedSubscriberRepository' => $this->diContainer->get(ScheduledTaskQueuedSubscriberRepository::class),
     ], $this);
     verify($task->getStatus())->notNull();
     verify($scheduler->processWelcomeNewsletter($newsletter, $task))->true();
@@ -319,6 +323,7 @@ class SchedulerTest extends \MailPoetTest {
     $scheduler = Stub::make(Scheduler::class, [
       'verifyWPSubscriber' => Expected::exactly(1, true),
       'scheduledTasksRepository' => $this->diContainer->get(ScheduledTasksRepository::class),
+      'scheduledTaskQueuedSubscriberRepository' => $this->diContainer->get(ScheduledTaskQueuedSubscriberRepository::class),
     ], $this);
     verify($task->getStatus())->notNull();
     verify($scheduler->processWelcomeNewsletter($newsletter, $task))->true();
@@ -446,11 +451,8 @@ class SchedulerTest extends \MailPoetTest {
     // return true
     verify($scheduler->processScheduledStandardNewsletter($newsletter, $task))->true();
     // update queue's list of subscribers to process
-    $updatedSubscribers = $task->getSubscribersByProcessed(ScheduledTaskSubscriberEntity::STATUS_UNPROCESSED);
-    $updatedSubscribersIds = array_map(function(SubscriberEntity $subscriber): int {
-      return (int)$subscriber->getId();
-    }, $updatedSubscribers);
-    verify($updatedSubscribersIds)->equals([$subscriber->getId()]);
+    $updatedSubscribersIds = $this->getQueuedSubscriberIds($task);
+    verify($updatedSubscribersIds)->equals([(int)$subscriber->getId()]);
     // set queue's status to null
     verify($task->getStatus())->null();
     // set newsletter's status to sending
@@ -508,11 +510,8 @@ class SchedulerTest extends \MailPoetTest {
     // to that of the notification history
     $sendingQueue = $task->getSendingQueue();
     $this->assertInstanceOf(SendingQueueEntity::class, $sendingQueue);
-    $updatedSubscribers = $task->getSubscribersByProcessed(ScheduledTaskSubscriberEntity::STATUS_UNPROCESSED);
-    $updatedSubscribersIds = array_map(function(SubscriberEntity $subscriber): int {
-      return (int)$subscriber->getId();
-    }, $updatedSubscribers);
-    verify($updatedSubscribersIds)->equals([$subscriber->getId()]);
+    $updatedSubscribersIds = $this->getQueuedSubscriberIds($task);
+    verify($updatedSubscribersIds)->equals([(int)$subscriber->getId()]);
     $scheduledNewsletter = $sendingQueue->getNewsletter();
     $this->assertInstanceOf(NewsletterEntity::class, $scheduledNewsletter);
     verify($scheduledNewsletter->getId())->equals($notificationHistory->getId());
@@ -537,9 +536,8 @@ class SchedulerTest extends \MailPoetTest {
     $this->entityManager->refresh($newsletter);
 
     // Prefill scheduled task subscriber
-    $scheduledTaskSubscriber = new ScheduledTaskSubscriberEntity($task, $subscriber);
+    $scheduledTaskSubscriber = new ScheduledTaskQueuedSubscriberEntity($task, $subscriber);
     $this->entityManager->persist($scheduledTaskSubscriber);
-    $task->getSubscribers()->add($scheduledTaskSubscriber);
     $this->entityManager->flush();
 
     // return true
@@ -682,9 +680,7 @@ class SchedulerTest extends \MailPoetTest {
     verify($refetchedTask->getStatus())->null();
     verify($refetchedNewsletter->getStatus())->equals(NewsletterEntity::STATUS_SENT);
 
-    $scheduledSubscriberIds = array_map(function (ScheduledTaskSubscriberEntity $taskSubscriber): int {
-      return (int)$taskSubscriber->getSubscriberId();
-    }, $refetchedTask->getSubscribers()->toArray());
+    $scheduledSubscriberIds = $this->getQueuedSubscriberIds($refetchedTask);
 
     verify($scheduledSubscriberIds)->equals([(int)$replaySubscriber->getId()]);
 
@@ -840,10 +836,7 @@ class SchedulerTest extends \MailPoetTest {
     $this->assertInstanceOf(ScheduledTaskEntity::class, $task);
     verify($task->getStatus())->null();
     // task should have 1 subscriber added from segment
-    $subscribers = $task->getSubscribers();
-    $this->assertCount(1, $subscribers);
-    $this->assertInstanceOf(ScheduledTaskSubscriberEntity::class, $subscribers[0]);
-    $this->assertSame($subscriber, $subscribers[0]->getSubscriber());
+    $this->assertSame([(int)$subscriber->getId()], $this->getQueuedSubscriberIds($task));
   }
 
   public function testItProcessesScheduledAutomaticEmailWhenSendingToSegmentAndSubscriberIsPrefilled() {
@@ -861,9 +854,8 @@ class SchedulerTest extends \MailPoetTest {
 
     $task = $this->createTaskWithQueue($newsletter);
     // Prefill scheduled task subscriber
-    $scheduledTaskSubscriber = new ScheduledTaskSubscriberEntity($task, $subscriber);
+    $scheduledTaskSubscriber = new ScheduledTaskQueuedSubscriberEntity($task, $subscriber);
     $this->entityManager->persist($scheduledTaskSubscriber);
-    $task->getSubscribers()->add($scheduledTaskSubscriber);
     $this->entityManager->flush();
 
     // task should have its status set to null (i.e., sending)
@@ -874,10 +866,7 @@ class SchedulerTest extends \MailPoetTest {
     $this->assertInstanceOf(ScheduledTaskEntity::class, $task);
     verify($task->getStatus())->null();
     // task should have 1 subscriber added from segment
-    $subscribers = $task->getSubscribers();
-    $this->assertCount(1, $subscribers);
-    $this->assertInstanceOf(ScheduledTaskSubscriberEntity::class, $subscribers[0]);
-    $this->assertSame($subscriber, $subscribers[0]->getSubscriber());
+    $this->assertSame([(int)$subscriber->getId()], $this->getQueuedSubscriberIds($task));
   }
 
   public function testItProcessesScheduledAutomationEmail() {
@@ -1022,12 +1011,21 @@ class SchedulerTest extends \MailPoetTest {
     return $task;
   }
 
-  private function createTaskSubscriber(ScheduledTaskEntity $task, SubscriberEntity $subscriber): ScheduledTaskSubscriberEntity {
-    $scheduledTaskSubscriber = new ScheduledTaskSubscriberEntity($task, $subscriber);
+  private function createTaskSubscriber(ScheduledTaskEntity $task, SubscriberEntity $subscriber): ScheduledTaskQueuedSubscriberEntity {
+    $scheduledTaskSubscriber = new ScheduledTaskQueuedSubscriberEntity($task, $subscriber);
     $this->entityManager->persist($scheduledTaskSubscriber);
-    $task->getSubscribers()->add($scheduledTaskSubscriber);
     $this->entityManager->flush();
     return $scheduledTaskSubscriber;
+  }
+
+  /** @return int[] */
+  private function getQueuedSubscriberIds(ScheduledTaskEntity $task): array {
+    $taskId = $task->getId();
+    if (!$taskId) {
+      return [];
+    }
+    return $this->diContainer->get(ScheduledTaskQueuedSubscriberRepository::class)
+      ->getSubscriberIdsBatchForTask($taskId, 0, 100);
   }
 
   private function getSchedulerMock(array $mocks): Scheduler {

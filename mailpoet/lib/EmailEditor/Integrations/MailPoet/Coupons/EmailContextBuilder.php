@@ -4,18 +4,27 @@ namespace MailPoet\EmailEditor\Integrations\MailPoet\Coupons;
 
 use MailPoet\EmailEditor\Integrations\MailPoet\AutomationEmailContextProvider;
 use MailPoet\Entities\NewsletterEntity;
+use MailPoet\Entities\ScheduledTaskEntity;
 use MailPoet\Entities\SendingQueueEntity;
+use MailPoet\Newsletter\Sending\ScheduledTaskQueuedSubscriberRepository;
+use MailPoet\Subscribers\SubscribersRepository;
 use MailPoet\WP\Functions as WPFunctions;
 
 class EmailContextBuilder {
   private WPFunctions $wp;
+  private ScheduledTaskQueuedSubscriberRepository $scheduledTaskQueuedSubscriberRepository;
+  private SubscribersRepository $subscribersRepository;
   private ?AutomationEmailContextProvider $automationEmailContextProvider;
 
   public function __construct(
     WPFunctions $wp,
+    ScheduledTaskQueuedSubscriberRepository $scheduledTaskQueuedSubscriberRepository,
+    SubscribersRepository $subscribersRepository,
     ?AutomationEmailContextProvider $automationEmailContextProvider = null
   ) {
     $this->wp = $wp;
+    $this->scheduledTaskQueuedSubscriberRepository = $scheduledTaskQueuedSubscriberRepository;
+    $this->subscribersRepository = $subscribersRepository;
     $this->automationEmailContextProvider = $automationEmailContextProvider;
   }
 
@@ -49,8 +58,7 @@ class EmailContextBuilder {
     }
 
     $task = $sendingQueue->getTask();
-    $subscribers = $task ? $task->getSubscribers() : null;
-    $subscriberCount = $subscribers ? count($subscribers) : 0;
+    $subscriberCount = $task ? $this->scheduledTaskQueuedSubscriberRepository->countForTask($task) : 0;
     $context['subscriber_count'] = $subscriberCount;
 
     if ($subscriberCount !== 1) {
@@ -65,9 +73,7 @@ class EmailContextBuilder {
     // Only one-recipient automation sends can safely expose a unique recipient
     // email to WooCommerce. Bulk renders must not use the first subscriber as a
     // stand-in for everyone who will receive the email.
-    $firstSubscriber = $subscribers ? $subscribers->first() : null;
-    $subscriber = $firstSubscriber ? $firstSubscriber->getSubscriber() : null;
-    $recipientEmail = $subscriber ? $subscriber->getEmail() : null;
+    $recipientEmail = $task ? $this->getFirstQueuedRecipientEmail($task) : null;
     if (is_string($recipientEmail) && $this->wp->isEmail($recipientEmail)) {
       $context['recipient_email'] = $recipientEmail;
     }
@@ -77,8 +83,20 @@ class EmailContextBuilder {
 
   private function getQueueSubscriberCount(SendingQueueEntity $sendingQueue): int {
     $task = $sendingQueue->getTask();
-    $subscribers = $task ? $task->getSubscribers() : null;
-    return $subscribers ? count($subscribers) : 0;
+    return $task ? $this->scheduledTaskQueuedSubscriberRepository->countForTask($task) : 0;
+  }
+
+  private function getFirstQueuedRecipientEmail(ScheduledTaskEntity $task): ?string {
+    $taskId = $task->getId();
+    if (!$taskId) {
+      return null;
+    }
+    $subscriberIds = $this->scheduledTaskQueuedSubscriberRepository->getSubscriberIdsBatchForTask($taskId, 0, 1);
+    if (!$subscriberIds) {
+      return null;
+    }
+    $subscriber = $this->subscribersRepository->findOneById($subscriberIds[0]);
+    return $subscriber ? $subscriber->getEmail() : null;
   }
 
   private function isAutomationType(NewsletterEntity $newsletter): bool {

@@ -7,7 +7,6 @@ use MailPoet\Cron\CronWorkerScheduler;
 use MailPoet\Entities\NewsletterEntity;
 use MailPoet\Entities\NewsletterSegmentEntity;
 use MailPoet\Entities\ScheduledTaskEntity;
-use MailPoet\Entities\ScheduledTaskSubscriberEntity;
 use MailPoet\Entities\SegmentEntity;
 use MailPoet\Entities\SubscriberEntity;
 use MailPoet\Logging\LoggerFactory;
@@ -17,6 +16,7 @@ use MailPoet\Newsletter\Scheduler\Scheduler as NewsletterScheduler;
 use MailPoet\Newsletter\Scheduler\WelcomeScheduler;
 use MailPoet\Newsletter\Segment\NewsletterSegmentRepository;
 use MailPoet\Newsletter\Sending\NewsletterReplayMetadata;
+use MailPoet\Newsletter\Sending\ScheduledTaskQueuedSubscriberRepository;
 use MailPoet\Newsletter\Sending\ScheduledTasksRepository;
 use MailPoet\Newsletter\Sending\ScheduledTaskSubscribersRepository;
 use MailPoet\Newsletter\Sending\SendingQueuesRepository;
@@ -49,6 +49,9 @@ class Scheduler {
 
   /** @var ScheduledTaskSubscribersRepository */
   private $scheduledTaskSubscribersRepository;
+
+  /** @var ScheduledTaskQueuedSubscriberRepository */
+  private $scheduledTaskQueuedSubscriberRepository;
 
   /** @var SendingQueuesRepository */
   private $sendingQueuesRepository;
@@ -84,6 +87,7 @@ class Scheduler {
     CronWorkerScheduler $cronWorkerScheduler,
     ScheduledTasksRepository $scheduledTasksRepository,
     ScheduledTaskSubscribersRepository $scheduledTaskSubscribersRepository,
+    ScheduledTaskQueuedSubscriberRepository $scheduledTaskQueuedSubscriberRepository,
     SendingQueuesRepository $sendingQueuesRepository,
     NewslettersRepository $newslettersRepository,
     SegmentsRepository $segmentsRepository,
@@ -100,6 +104,7 @@ class Scheduler {
     $this->cronWorkerScheduler = $cronWorkerScheduler;
     $this->scheduledTasksRepository = $scheduledTasksRepository;
     $this->scheduledTaskSubscribersRepository = $scheduledTaskSubscribersRepository;
+    $this->scheduledTaskQueuedSubscriberRepository = $scheduledTaskQueuedSubscriberRepository;
     $this->sendingQueuesRepository = $sendingQueuesRepository;
     $this->newslettersRepository = $newslettersRepository;
     $this->segmentsRepository = $segmentsRepository;
@@ -169,12 +174,11 @@ class Scheduler {
   }
 
   public function processWelcomeNewsletter(NewsletterEntity $newsletter, ScheduledTaskEntity $task) {
-    $subscribers = $task->getSubscribers();
-    if (empty($subscribers[0])) {
+    $subscriberId = $this->getFirstQueuedSubscriberId($task);
+    if (!$subscriberId) {
       $this->deleteByTask($task);
       return false;
     }
-    $subscriberId = (int)$subscribers[0]->getSubscriberId();
     if ($newsletter->getOptionValue('event') === 'segment') {
       if ($this->verifyMailpoetSubscriber($subscriberId, $newsletter, $task) === false) {
         return false;
@@ -210,7 +214,7 @@ class Scheduler {
 
     // ensure that subscribers are in segments
     $this->subscribersFinder->addSubscribersToTaskFromSegments($task, $segments, $newsletter->getFilterSegmentId());
-    $subscribersCount = $task->getSubscribers()->count();
+    $subscribersCount = $this->scheduledTaskQueuedSubscriberRepository->countForTask($task);
     if (empty($subscribersCount)) {
       $this->loggerFactory->getLogger(LoggerFactory::TOPIC_POST_NOTIFICATIONS)->info(
         'post notification no subscribers',
@@ -257,14 +261,13 @@ class Scheduler {
       $segment = $this->segmentsRepository->findOneById($newsletter->getOptionValue('segment'));
       if ($segment instanceof SegmentEntity) {
         $this->subscribersFinder->addSubscribersToTaskFromSegments($task, [(int)$segment->getId()]);
-        if (!$task->getSubscribers()->count()) {
+        if (!$this->scheduledTaskQueuedSubscriberRepository->countForTask($task)) {
           $this->deleteByTask($task);
           return false;
         }
       }
     } else {
-      $subscribers = $task->getSubscribers();
-      $subscriber = isset($subscribers[0]) ? $subscribers[0]->getSubscriber() : null;
+      $subscriber = $this->getFirstQueuedSubscriber($task);
       if (!$subscriber) {
         $this->deleteByTask($task);
         return false;
@@ -280,8 +283,7 @@ class Scheduler {
   }
 
   public function processScheduledAutomationEmail(ScheduledTaskEntity $task): bool {
-    $subscribers = $task->getSubscribers();
-    $subscriber = isset($subscribers[0]) ? $subscribers[0]->getSubscriber() : null;
+    $subscriber = $this->getFirstQueuedSubscriber($task);
     if (!$subscriber) {
       $this->deleteByTask($task);
       return false;
@@ -296,8 +298,7 @@ class Scheduler {
   }
 
   public function processScheduledTransactionalEmail(ScheduledTaskEntity $task): bool {
-    $subscribers = $task->getSubscribers();
-    $subscriber = isset($subscribers[0]) ? $subscribers[0]->getSubscriber() : null;
+    $subscriber = $this->getFirstQueuedSubscriber($task);
     if (!$subscriber) {
       $this->deleteByTask($task);
       return false;
@@ -335,21 +336,21 @@ class Scheduler {
   }
 
   private function processLatestNewsletterReplay(ScheduledTaskEntity $task): bool {
-    $subscribers = $task->getSubscribers();
-    if ($subscribers->isEmpty()) {
+    $subscribersCount = $this->scheduledTaskQueuedSubscriberRepository->countForTask($task);
+    if ($subscribersCount === 0) {
       $this->deleteByTask($task);
       return false;
     }
 
     $queue = $task->getSendingQueue();
     $meta = $queue ? $queue->getMeta() : [];
-    $taskSubscriber = $subscribers->first();
+    $subscriberId = $this->getFirstQueuedSubscriberId($task);
     $expectedSubscriberId = $meta[NewsletterReplayMetadata::REPLAY_SUBSCRIBER_ID] ?? null;
     if (
-      $subscribers->count() !== 1
-      || !$taskSubscriber instanceof ScheduledTaskSubscriberEntity
+      $subscribersCount !== 1
+      || $subscriberId === null
       || !is_numeric($expectedSubscriberId)
-      || (int)$taskSubscriber->getSubscriberId() !== (int)$expectedSubscriberId
+      || $subscriberId !== (int)$expectedSubscriberId
     ) {
       $task->setStatus(ScheduledTaskEntity::STATUS_PAUSED);
       $this->scheduledTasksRepository->flush();
@@ -492,6 +493,23 @@ class Scheduler {
    */
   public function getScheduledSendingTasks(): array {
     return $this->scheduledTasksRepository->findScheduledSendingTasks(self::TASK_BATCH_SIZE);
+  }
+
+  private function getFirstQueuedSubscriberId(ScheduledTaskEntity $task): ?int {
+    $taskId = $task->getId();
+    if (!$taskId) {
+      return null;
+    }
+    $subscriberIds = $this->scheduledTaskQueuedSubscriberRepository->getSubscriberIdsBatchForTask($taskId, 0, 1);
+    return $subscriberIds[0] ?? null;
+  }
+
+  private function getFirstQueuedSubscriber(ScheduledTaskEntity $task): ?SubscriberEntity {
+    $subscriberId = $this->getFirstQueuedSubscriberId($task);
+    if (!$subscriberId) {
+      return null;
+    }
+    return $this->subscribersRepository->findOneById($subscriberId);
   }
 
   private function deleteByTask(ScheduledTaskEntity $task): void {

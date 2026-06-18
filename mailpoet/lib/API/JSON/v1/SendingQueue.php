@@ -18,6 +18,7 @@ use MailPoet\Entities\SendingQueueEntity;
 use MailPoet\Mailer\MailerFactory;
 use MailPoet\Newsletter\NewslettersRepository;
 use MailPoet\Newsletter\NewsletterValidator;
+use MailPoet\Newsletter\Sending\ScheduledTaskQueuedSubscriberRepository;
 use MailPoet\Newsletter\Sending\ScheduledTasksRepository;
 use MailPoet\Newsletter\Sending\SendingQueuesRepository;
 use MailPoet\Newsletter\Sending\TimeZoneCampaignScheduler;
@@ -46,6 +47,9 @@ class SendingQueue extends APIEndpoint {
   /** @var ScheduledTasksRepository */
   private $scheduledTasksRepository;
 
+  /** @var ScheduledTaskQueuedSubscriberRepository */
+  private $scheduledTaskQueuedSubscriberRepository;
+
   /** @var MailerFactory */
   private $mailerFactory;
 
@@ -73,6 +77,7 @@ class SendingQueue extends APIEndpoint {
     SendingQueuesRepository $sendingQueuesRepository,
     SubscribersFinder $subscribersFinder,
     ScheduledTasksRepository $scheduledTasksRepository,
+    ScheduledTaskQueuedSubscriberRepository $scheduledTaskQueuedSubscriberRepository,
     MailerFactory $mailerFactory,
     SettingsController $settings,
     DaemonTrigger $actionSchedulerDaemonTriggerAction,
@@ -86,6 +91,7 @@ class SendingQueue extends APIEndpoint {
     $this->newsletterRepository = $newsletterRepository;
     $this->sendingQueuesRepository = $sendingQueuesRepository;
     $this->scheduledTasksRepository = $scheduledTasksRepository;
+    $this->scheduledTaskQueuedSubscriberRepository = $scheduledTaskQueuedSubscriberRepository;
     $this->mailerFactory = $mailerFactory;
     $this->settings = $settings;
     $this->actionSchedulerDaemonTriggerAction = $actionSchedulerDaemonTriggerAction;
@@ -192,7 +198,7 @@ class SendingQueue extends APIEndpoint {
 
         $this->scheduledTasksRepository->refresh($scheduledTask);
         $this->subscribersFinder->addSubscribersToTaskFromSegments($scheduledTask, $segments, $newsletter->getFilterSegmentId());
-        $subscribersCount = $scheduledTask->getSubscribers()->count();
+        $subscribersCount = $this->scheduledTaskQueuedSubscriberRepository->countForTask($scheduledTask);
 
         if (!$subscribersCount) {
           return $this->errorResponse([

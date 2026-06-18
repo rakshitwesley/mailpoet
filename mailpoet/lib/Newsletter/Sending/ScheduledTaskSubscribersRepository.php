@@ -10,12 +10,24 @@ use MailPoet\InvalidStateException;
 use MailPoetVendor\Carbon\Carbon;
 use MailPoetVendor\Doctrine\DBAL\ArrayParameterType;
 use MailPoetVendor\Doctrine\DBAL\ParameterType;
+use MailPoetVendor\Doctrine\ORM\EntityManager;
 use MailPoetVendor\Doctrine\ORM\QueryBuilder;
 
 /**
  * @extends Repository<ScheduledTaskSubscriberEntity>
  */
 class ScheduledTaskSubscribersRepository extends Repository {
+  /** @var ScheduledTaskQueuedSubscriberRepository */
+  private $scheduledTaskQueuedSubscriberRepository;
+
+  public function __construct(
+    EntityManager $entityManager,
+    ScheduledTaskQueuedSubscriberRepository $scheduledTaskQueuedSubscriberRepository
+  ) {
+    parent::__construct($entityManager);
+    $this->scheduledTaskQueuedSubscriberRepository = $scheduledTaskQueuedSubscriberRepository;
+  }
+
   protected function getEntityClassName() {
     return ScheduledTaskSubscriberEntity::class;
   }
@@ -153,6 +165,9 @@ class ScheduledTaskSubscribersRepository extends Repository {
       $task = $entity->getTask();
       return $task && in_array($task->getId(), $ids, true);
     });
+
+    // also clear any pending (queued) rows for these sending tasks; no-op for non-sending tasks
+    $this->scheduledTaskQueuedSubscriberRepository->deleteByTaskIds($ids);
   }
 
   public function deleteByScheduledTask(ScheduledTaskEntity $scheduledTask): void {
@@ -167,6 +182,9 @@ class ScheduledTaskSubscribersRepository extends Repository {
     $this->detachAll(function (ScheduledTaskSubscriberEntity $entity) use ($scheduledTask) {
       return $entity->getTask() === $scheduledTask;
     });
+
+    // also clear any pending (queued) rows for this sending task; no-op for non-sending tasks
+    $this->scheduledTaskQueuedSubscriberRepository->deleteByScheduledTask($scheduledTask);
   }
 
   public function deleteByScheduledTaskAndSubscriberIds(ScheduledTaskEntity $scheduledTask, array $subscriberIds): void {

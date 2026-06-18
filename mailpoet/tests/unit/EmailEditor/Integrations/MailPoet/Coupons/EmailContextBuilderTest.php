@@ -5,19 +5,19 @@ namespace unit\EmailEditor\Integrations\MailPoet\Coupons;
 use MailPoet\EmailEditor\Integrations\MailPoet\Coupons\EmailContextBuilder;
 use MailPoet\Entities\NewsletterEntity;
 use MailPoet\Entities\ScheduledTaskEntity;
-use MailPoet\Entities\ScheduledTaskSubscriberEntity;
 use MailPoet\Entities\SendingQueueEntity;
 use MailPoet\Entities\SubscriberEntity;
+use MailPoet\Newsletter\Sending\ScheduledTaskQueuedSubscriberRepository;
+use MailPoet\Subscribers\SubscribersRepository;
 use MailPoet\WP\Functions as WPFunctions;
-use MailPoetVendor\Doctrine\Common\Collections\ArrayCollection;
 
 class EmailContextBuilderTest extends \MailPoetUnitTest {
   public function testItMarksSingleRecipientAutomationAsRealSendWithoutValidRecipientEmail(): void {
-    $builder = new EmailContextBuilder($this->makeWpFunctions());
+    $builder = $this->makeBuilder('not-an-email');
 
     $context = $builder->build(
       $this->makeNewsletter(NewsletterEntity::TYPE_AUTOMATION),
-      $this->makeSendingQueue('not-an-email'),
+      $this->makeSendingQueue(),
       false
     );
 
@@ -29,17 +29,32 @@ class EmailContextBuilderTest extends \MailPoetUnitTest {
   }
 
   public function testItAddsRecipientEmailForSingleRecipientAutomationWithValidRecipientEmail(): void {
-    $builder = new EmailContextBuilder($this->makeWpFunctions());
+    $builder = $this->makeBuilder('subscriber@example.com');
 
     $context = $builder->build(
       $this->makeNewsletter(NewsletterEntity::TYPE_AUTOMATION),
-      $this->makeSendingQueue('subscriber@example.com'),
+      $this->makeSendingQueue(),
       false
     );
 
     verify($context['recipient_email'])->equals('subscriber@example.com');
     verify($context['is_real_send'])->true();
     verify($context['is_single_recipient'])->true();
+  }
+
+  private function makeBuilder(string $recipientEmail): EmailContextBuilder {
+    $queueRepository = $this->make(ScheduledTaskQueuedSubscriberRepository::class, [
+      'countForTask' => 1,
+      'getSubscriberIdsBatchForTask' => [123],
+    ]);
+    $subscriber = $this->make(SubscriberEntity::class, [
+      'getEmail' => $recipientEmail,
+    ]);
+    $subscribersRepository = $this->make(SubscribersRepository::class, [
+      'findOneById' => $subscriber,
+    ]);
+
+    return new EmailContextBuilder($this->makeWpFunctions(), $queueRepository, $subscribersRepository);
   }
 
   private function makeNewsletter(string $type): NewsletterEntity {
@@ -49,15 +64,9 @@ class EmailContextBuilderTest extends \MailPoetUnitTest {
     ]);
   }
 
-  private function makeSendingQueue(string $subscriberEmail): SendingQueueEntity {
-    $subscriber = $this->make(SubscriberEntity::class, [
-      'getEmail' => $subscriberEmail,
-    ]);
-    $taskSubscriber = $this->make(ScheduledTaskSubscriberEntity::class, [
-      'getSubscriber' => $subscriber,
-    ]);
+  private function makeSendingQueue(): SendingQueueEntity {
     $task = $this->make(ScheduledTaskEntity::class, [
-      'getSubscribers' => new ArrayCollection([$taskSubscriber]),
+      'getId' => 5,
     ]);
 
     return $this->make(SendingQueueEntity::class, [

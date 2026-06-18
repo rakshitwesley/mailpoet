@@ -3,23 +3,36 @@
 namespace MailPoet\Tasks\Subscribers;
 
 use MailPoet\DI\ContainerWrapper;
+use MailPoet\Newsletter\Sending\ScheduledTaskQueuedSubscriberRepository;
 use MailPoet\Newsletter\Sending\ScheduledTaskSubscribersRepository;
 
 /**
  * @implements \Iterator<null, array>
  */
 class BatchIterator implements \Iterator, \Countable {
+  // Where to read the pending subscribers from. Sending tasks read from the
+  // queue table; bounce/confirmation tasks keep reading the legacy log table.
+  const SOURCE_LOG = 'log';
+  const SOURCE_QUEUE = 'queue';
+
   private $taskId;
   private $batchSize;
   private $lastProcessedId = 0;
   private $batchLastId;
 
+  /** @var string */
+  private $source;
+
   /** @var ScheduledTaskSubscribersRepository */
   private $scheduledTaskSubscribersRepository;
 
+  /** @var ScheduledTaskQueuedSubscriberRepository */
+  private $scheduledTaskQueuedSubscriberRepository;
+
   public function __construct(
     $taskId,
-    $batchSize
+    $batchSize,
+    string $source = self::SOURCE_LOG
   ) {
     if ($taskId <= 0) {
       throw new \Exception('Task ID must be greater than zero');
@@ -28,7 +41,9 @@ class BatchIterator implements \Iterator, \Countable {
     }
     $this->taskId = (int)$taskId;
     $this->batchSize = (int)$batchSize;
+    $this->source = $source;
     $this->scheduledTaskSubscribersRepository = ContainerWrapper::getInstance()->get(ScheduledTaskSubscribersRepository::class);
+    $this->scheduledTaskQueuedSubscriberRepository = ContainerWrapper::getInstance()->get(ScheduledTaskQueuedSubscriberRepository::class);
   }
 
   public function rewind(): void {
@@ -40,7 +55,9 @@ class BatchIterator implements \Iterator, \Countable {
    */
   #[\ReturnTypeWillChange]
   public function current() {
-    $subscribers = $this->scheduledTaskSubscribersRepository->getSubscriberIdsBatchForTask($this->taskId, $this->lastProcessedId, $this->batchSize);
+    $subscribers = $this->source === self::SOURCE_QUEUE
+      ? $this->scheduledTaskQueuedSubscriberRepository->getSubscriberIdsBatchForTask($this->taskId, $this->lastProcessedId, $this->batchSize)
+      : $this->scheduledTaskSubscribersRepository->getSubscriberIdsBatchForTask($this->taskId, $this->lastProcessedId, $this->batchSize);
     $this->batchLastId = end($subscribers);
     return $subscribers;
   }
@@ -62,6 +79,9 @@ class BatchIterator implements \Iterator, \Countable {
   }
 
   public function count(): int {
-    return max(0, $this->scheduledTaskSubscribersRepository->countSubscriberIdsBatchForTask($this->taskId, $this->lastProcessedId));
+    $count = $this->source === self::SOURCE_QUEUE
+      ? $this->scheduledTaskQueuedSubscriberRepository->countSubscriberIdsBatchForTask($this->taskId, $this->lastProcessedId)
+      : $this->scheduledTaskSubscribersRepository->countSubscriberIdsBatchForTask($this->taskId, $this->lastProcessedId);
+    return max(0, $count);
   }
 }

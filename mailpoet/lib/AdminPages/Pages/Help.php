@@ -8,12 +8,15 @@ use MailPoet\Cron\ActionScheduler\Actions\DaemonTrigger;
 use MailPoet\Cron\CronHelper;
 use MailPoet\Cron\Workers\SendingQueue\SendingQueue;
 use MailPoet\Entities\ScheduledTaskEntity;
+use MailPoet\Entities\SubscriberEntity;
 use MailPoet\Mailer\MailerLog;
+use MailPoet\Newsletter\Sending\ScheduledTaskQueuedSubscriberRepository;
 use MailPoet\Newsletter\Sending\ScheduledTasksRepository;
 use MailPoet\Newsletter\Sending\SendingQueuesRepository;
 use MailPoet\Newsletter\Url as NewsletterURL;
 use MailPoet\Router\Endpoints\CronDaemon;
 use MailPoet\Services\Bridge;
+use MailPoet\Subscribers\SubscribersRepository;
 use MailPoet\SystemReport\SystemReportCollector;
 use MailPoet\WP\DateTime;
 use MailPoet\WP\Functions as WPFunctions;
@@ -25,6 +28,8 @@ class Help {
   private Bridge $bridge;
   private ScheduledTasksRepository $scheduledTasksRepository;
   private SendingQueuesRepository $sendingQueuesRepository;
+  private ScheduledTaskQueuedSubscriberRepository $scheduledTaskQueuedSubscriberRepository;
+  private SubscribersRepository $subscribersRepository;
   private NewsletterURL $newsletterUrl;
 
   public function __construct(
@@ -34,6 +39,8 @@ class Help {
     Bridge $bridge,
     ScheduledTasksRepository $scheduledTasksRepository,
     SendingQueuesRepository $sendingQueuesRepository,
+    ScheduledTaskQueuedSubscriberRepository $scheduledTaskQueuedSubscriberRepository,
+    SubscribersRepository $subscribersRepository,
     NewsletterURL $newsletterUrl
   ) {
     $this->pageRenderer = $pageRenderer;
@@ -42,6 +49,8 @@ class Help {
     $this->bridge = $bridge;
     $this->scheduledTasksRepository = $scheduledTasksRepository;
     $this->sendingQueuesRepository = $sendingQueuesRepository;
+    $this->scheduledTaskQueuedSubscriberRepository = $scheduledTaskQueuedSubscriberRepository;
+    $this->subscribersRepository = $subscribersRepository;
     $this->newsletterUrl = $newsletterUrl;
   }
 
@@ -131,11 +140,9 @@ class Help {
     if ($task->getType() === SendingQueue::TASK_TYPE) {
       $queue = $this->sendingQueuesRepository->findOneBy(['task' => $task]);
       $newsletter = $queue ? $queue->getNewsletter() : null;
-      $subscribers = $task->getSubscribers();
-      // We only show subscriber's email for 1:1 emails (e.g. automations) and not bulk campaigns
-      if ($subscribers->count() === 1) {
-        $subscriber = $subscribers->first() ? $subscribers->first()->getSubscriber() : null;
-      }
+      // We only show subscriber's email for 1:1 emails (e.g. automations) and not bulk campaigns.
+      // A pending recipient lives in the queue; once sent it is moved to the log.
+      $subscriber = $this->getSingleTaskSubscriber($task);
     }
 
     return [
@@ -164,5 +171,22 @@ class Help {
       ],
       'subscriberEmail' => $subscriber ? $subscriber->getEmail() : null,
     ];
+  }
+
+  private function getSingleTaskSubscriber(ScheduledTaskEntity $task): ?SubscriberEntity {
+    $taskId = $task->getId();
+    if ($taskId && $this->scheduledTaskQueuedSubscriberRepository->countForTask($task) === 1) {
+      $subscriberIds = $this->scheduledTaskQueuedSubscriberRepository->getSubscriberIdsBatchForTask($taskId, 0, 1);
+      return $subscriberIds ? $this->subscribersRepository->findOneById($subscriberIds[0]) : null;
+    }
+
+    // completed tasks have their recipient in the log
+    $logSubscribers = $task->getSubscribers();
+    if ($logSubscribers->count() === 1) {
+      $first = $logSubscribers->first();
+      return $first ? $first->getSubscriber() : null;
+    }
+
+    return null;
   }
 }
